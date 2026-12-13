@@ -11,6 +11,7 @@ namespace BFunky\Test\HttpParser;
 use BFunky\HttpParser\Entity\HttpResponseHeader;
 use BFunky\HttpParser\Exception\HttpParserBadFormatException;
 use BFunky\HttpParser\HttpResponseParser;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 class HttpResponseParserTest extends TestCase
@@ -109,5 +110,36 @@ RAW;
         $this->assertSame('200', $parser->getHeader()->getCode());
         $this->assertSame('', $parser->getHeader()->getMessage());
         $this->assertSame('HTTP/2', $parser->getHeader()->getProtocol());
+    }
+
+    public function testOnlyReturnsFieldsFromTheLastResponseBlock(): void
+    {
+        $parser = new HttpResponseParser();
+        $parser->parse(
+            "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
+            . "HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\n\r\n"
+            . "HTTP/2 200\r\nContent-Length: 4\r\n\r\n"
+        );
+
+        $this->assertSame('200', $parser->getHeader()->getCode());
+        $this->assertSame('4', $parser->get('Content-Length'));
+        $this->assertSame(['content-length'], array_keys($parser->getHttpFieldCollection()->getHttpFields()));
+    }
+
+    #[DataProvider('invalidResponseHeaders')]
+    public function testRejectsMalformedResponses(string $raw): void
+    {
+        $this->expectException(HttpParserBadFormatException::class);
+
+        (new HttpResponseParser())->parse($raw);
+    }
+
+    public static function invalidResponseHeaders(): array
+    {
+        return [
+            'invalid version' => ["HTTP/example 200 OK\n"],
+            'invalid status code' => ["HTTP/1.1 2e2 OK\n"],
+            'missing block delimiter' => ["HTTP/1.1 100 Continue\nHTTP/1.1 200 OK\n"],
+        ];
     }
 }

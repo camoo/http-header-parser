@@ -25,14 +25,22 @@ abstract class AbstractHttpParser implements HttpParserInterface
     /** HttpParser constructor. */
     public function __construct(?HttpFieldCollection $httpFieldCollection = null)
     {
-        $this->httpFieldCollection = $httpFieldCollection ?? HttpFieldCollection::fromHttpFieldArray([]);
-        $this->initialHttpFieldCollection = clone $this->httpFieldCollection;
+        $this->initialHttpFieldCollection = $httpFieldCollection === null
+            ? new HttpFieldCollection()
+            : clone $httpFieldCollection;
+        $this->resetParsedMessage();
     }
 
     public function parse(string $rawHttpHeader): void
     {
-        $this->httpFieldCollection = clone $this->initialHttpFieldCollection;
-        $this->process($rawHttpHeader);
+        $this->resetParsedMessage();
+
+        try {
+            $this->process($rawHttpHeader);
+        } catch (\Throwable $error) {
+            $this->resetParsedMessage();
+            throw $error;
+        }
     }
 
     /** @throws HttpFieldNotFoundOnCollection */
@@ -48,9 +56,10 @@ abstract class AbstractHttpParser implements HttpParserInterface
         return $httpField->getValue();
     }
 
+    /** @throws HttpParserBadFormatException */
     public function getHeader(): HttpHeaderInterface
     {
-        return $this->httpHeader;
+        return $this->httpHeader ?? throw new HttpParserBadFormatException();
     }
 
     public function getHttpFieldCollection(): HttpFieldCollection
@@ -66,31 +75,73 @@ abstract class AbstractHttpParser implements HttpParserInterface
     }
 
     /**
-     * Split the http string
+     * Read fields within each header block.
      *
      * @throws HttpParserBadFormatException
      */
     protected function extract(): void
     {
-        $headers = preg_split('/\r\n|\n|\r/', $this->httpRaw) ?: [];
-        $hasHeader = false;
+        $expectStartLine = true;
 
-        foreach ($headers as $headerLine) {
-            if (trim($headerLine) === '') {
+        foreach ($this->readLines() as $headerLine) {
+            if ($headerLine === '') {
+                if (isset($this->httpHeader) && !$this->allowsAdditionalHeaders()) {
+                    break;
+                }
+
+                $expectStartLine = true;
                 continue;
             }
 
-            if (!$hasHeader) {
+            if ($expectStartLine) {
+                if (isset($this->httpHeader)) {
+                    if (!str_starts_with($headerLine, 'HTTP/')) {
+                        break;
+                    }
+
+                    $this->validateFields();
+                    $this->httpFieldCollection = clone $this->initialHttpFieldCollection;
+                }
+
+                if (preg_match('/[\x00-\x08\x0a-\x1f\x7f]/', $headerLine) === 1) {
+                    throw new HttpParserBadFormatException();
+                }
+
                 $this->addHeader($headerLine);
-                $hasHeader = true;
-            } elseif (HttpDataValidation::isField($headerLine)) {
-                $this->addField($headerLine);
-            } else {
-                $this->addHeader($headerLine);
+                $expectStartLine = false;
+                continue;
             }
+
+            if (!HttpDataValidation::isField($headerLine)) {
+                throw new HttpParserBadFormatException();
+            }
+
+            $this->addField($headerLine);
         }
 
-        if (!$hasHeader) {
+        if (!isset($this->httpHeader)) {
+            throw new HttpParserBadFormatException();
+        }
+
+        $this->validateFields();
+    }
+
+    protected function allowsAdditionalHeaders(): bool
+    {
+        return false;
+    }
+
+    /** @throws HttpParserBadFormatException */
+    protected function validateFields(): void
+    {
+        $fields = $this->httpFieldCollection->getHttpFields();
+        $contentLength = $fields['content-length'] ?? null;
+
+        if ($contentLength !== null && (
+            isset($fields['transfer-encoding'])
+            || is_array($contentLength)
+            || preg_match('/\A[0-9]+\z/', $contentLength->getValue()) !== 1
+        )) {
             throw new HttpParserBadFormatException();
         }
     }
@@ -98,10 +149,9 @@ abstract class AbstractHttpParser implements HttpParserInterface
     /** @throws HttpParserBadFormatException */
     protected function addHeader(string $headerLine): void
     {
-        $data = preg_split('/[ \t]+/', trim($headerLine), 3) ?: [];
-        $data = array_pad($data, 3, '');
-        HttpDataValidation::checkHeaderOrRaiseError($data[0], $data[1], $data[2]);
-        $this->setHttpHeader($data[0], $data[1], $data[2]);
+        [$method, $path, $protocol] = array_pad(explode(' ', $headerLine, 3), 3, '');
+        HttpDataValidation::checkHeaderOrRaiseError($method, $path, $protocol);
+        $this->setHttpHeader($method, $path, $protocol);
     }
 
     protected function addField(string $headerLine): void
@@ -114,7 +164,9 @@ abstract class AbstractHttpParser implements HttpParserInterface
 
     protected function splitRawLine(string $line): array
     {
-        return array_map('trim', explode(':', $line, 2));
+        [$name, $value] = explode(':', $line, 2);
+
+        return [$name, trim($value, " \t")];
     }
 
     protected function setHttpRaw(string $httpRaw): HttpParserInterface
@@ -122,5 +174,31 @@ abstract class AbstractHttpParser implements HttpParserInterface
         $this->httpRaw = $httpRaw;
 
         return $this;
+    }
+
+    private function resetParsedMessage(): void
+    {
+        unset($this->httpHeader, $this->httpRaw);
+        $this->httpFieldCollection = clone $this->initialHttpFieldCollection;
+    }
+
+    /** @return \Generator<int, string> */
+    private function readLines(): \Generator
+    {
+        $offset = 0;
+        $length = strlen($this->httpRaw);
+
+        while ($offset < $length) {
+            $newline = strpos($this->httpRaw, "\n", $offset);
+            if ($newline === false) {
+                yield substr($this->httpRaw, $offset);
+
+                return;
+            }
+
+            $end = $newline > $offset && $this->httpRaw[$newline - 1] === "\r" ? $newline - 1 : $newline;
+            yield substr($this->httpRaw, $offset, $end - $offset);
+            $offset = $newline + 1;
+        }
     }
 }
