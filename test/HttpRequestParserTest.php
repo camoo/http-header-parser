@@ -8,9 +8,13 @@
 
 namespace BFunky\Test\HttpParser;
 
+use BFunky\HttpParser\Entity\HttpField;
+use BFunky\HttpParser\Entity\HttpFieldCollection;
 use BFunky\HttpParser\Entity\HttpRequestHeader;
+use BFunky\HttpParser\Exception\HttpFieldNotFoundOnCollection;
 use BFunky\HttpParser\Exception\HttpParserBadFormatException;
 use BFunky\HttpParser\HttpRequestParser;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 class HttpRequestParserTest extends TestCase
@@ -76,7 +80,7 @@ RAW;
         $parser->parse("GET /second HTTP/1.1\nX-Second: two\n\n");
 
         $this->assertSame('/second', $parser->getHeader()->getPath());
-        $this->expectException(\BFunky\HttpParser\Exception\HttpFieldNotFoundOnCollection::class);
+        $this->expectException(HttpFieldNotFoundOnCollection::class);
         $parser->get('X-First');
     }
 
@@ -85,5 +89,70 @@ RAW;
         $this->expectException(HttpParserBadFormatException::class);
 
         (new HttpRequestParser())->parse("\r\n\r\n");
+    }
+
+    public function testStopsReadingRequestFieldsAtTheEmptyLine(): void
+    {
+        $parser = new HttpRequestParser();
+        $parser->parse("POST /notes HTTP/1.1\r\nContent-Type: text/plain\r\n\r\nTitle: Example note\r\n");
+
+        $this->assertSame('text/plain', $parser->get('Content-Type'));
+        $this->assertArrayNotHasKey('title', $parser->getHttpFieldCollection()->getHttpFields());
+    }
+
+    #[DataProvider('invalidRequestHeaders')]
+    public function testRejectsMalformedRequests(string $raw): void
+    {
+        $this->expectException(HttpParserBadFormatException::class);
+
+        (new HttpRequestParser())->parse($raw);
+    }
+
+    public static function invalidRequestHeaders(): array
+    {
+        return [
+            'invalid protocol' => ["GET / EXAMPLE/1.1\n"],
+            'invalid method' => ["G(ET / HTTP/1.1\n"],
+            'bare carriage return' => ["GET / HTTP/1.1\rX-Example: note\r"],
+            'invalid field name' => ["GET / HTTP/1.1\nX-Example : note\n"],
+            'indented field line' => ["GET / HTTP/1.1\n X-Example: note\n"],
+            'invalid field value' => ["GET / HTTP/1.1\nX-Example: note\x00\n"],
+            'duplicate host field' => ["GET / HTTP/1.1\nHost: example.test\nhost: example.test\n"],
+            'duplicate content length' => ["POST / HTTP/1.1\nContent-Length: 0\ncontent-length: 0\n"],
+            'invalid content length' => ["POST / HTTP/1.1\nContent-Length: -1\n"],
+            'conflicting framing fields' => ["POST / HTTP/1.1\nContent-Length: 0\nTransfer-Encoding: chunked\n"],
+        ];
+    }
+
+    public function testRejectedParseDiscardsPreviousAndPartialMessageData(): void
+    {
+        $parser = new HttpRequestParser();
+        $parser->parse("GET /previous HTTP/1.1\nX-Previous: example\n");
+
+        try {
+            $parser->parse("GET /current HTTP/1.1\nX-Current: example\nInvalid field line\n");
+            $this->fail('Expected invalid request to be rejected');
+        } catch (HttpParserBadFormatException) {
+            $this->assertSame([], $parser->getHttpFieldCollection()->getHttpFields());
+        }
+
+        $this->expectException(HttpParserBadFormatException::class);
+        $parser->getHeader();
+    }
+
+    public function testParserFieldCollectionsHaveIndependentValues(): void
+    {
+        $defaultField = HttpField::fromKeyAndValue('X-Example', 'default');
+        $parser = new HttpRequestParser(new HttpFieldCollection([$defaultField]));
+        $defaultField->setValue('changed outside the parser');
+
+        $parser->parse("GET / HTTP/1.1\nX-Example: parsed\n");
+        $fields = $parser->getHttpFieldCollection()->get('X-Example');
+        $fields[0]->setValue('changed in the copied collection');
+        $fields[1]->setValue('changed in the copied collection');
+
+        $this->assertSame("default\nparsed", $parser->get('X-Example'));
+        $parser->parse("GET / HTTP/1.1\n");
+        $this->assertSame('default', $parser->get('X-Example'));
     }
 }

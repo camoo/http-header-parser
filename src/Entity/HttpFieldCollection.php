@@ -12,7 +12,7 @@ class HttpFieldCollection
     /**
      * HttpFieldCollection constructor.
      *
-     * @param HttpField[] $httpFields
+     * @param array<HttpField|HttpField[]> $httpFields
      */
     public function __construct(private array $httpFields = [])
     {
@@ -29,6 +29,15 @@ class HttpFieldCollection
             }
 
             $this->add($httpField);
+        }
+    }
+
+    public function __clone(): void
+    {
+        foreach ($this->httpFields as $key => $field) {
+            $this->httpFields[$key] = is_array($field)
+                ? array_map(static fn (HttpField $line): HttpField => clone $line, $field)
+                : clone $field;
         }
     }
 
@@ -49,7 +58,7 @@ class HttpFieldCollection
         $this->httpFields[$key] = $obj;
     }
 
-    /** @return array<HttpField> */
+    /** @return array<HttpField|HttpField[]> */
     public function getHttpFields(): array
     {
         return $this->httpFields;
@@ -79,7 +88,7 @@ class HttpFieldCollection
     private function checkKeyExists(string $key): void
     {
         if (!array_key_exists($this->normalizeKey($key), $this->httpFields)) {
-            throw new  HttpFieldNotFoundOnCollection('Field ' . $key . ' not found');
+            throw new HttpFieldNotFoundOnCollection('Field ' . $key . ' not found');
         }
     }
 

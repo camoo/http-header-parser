@@ -9,9 +9,19 @@
 namespace BFunky\HttpParser;
 
 use BFunky\HttpParser\Entity\HttpRequestHeader;
+use BFunky\HttpParser\Exception\HttpParserBadFormatException;
 
 class HttpRequestParser extends AbstractHttpParser
 {
+    protected function validateFields(): void
+    {
+        parent::validateFields();
+
+        if (is_array($this->httpFieldCollection->getHttpFields()['host'] ?? null)) {
+            throw new HttpParserBadFormatException();
+        }
+    }
+
     /** @inheritdoc */
     protected function setHttpHeader(string $method, string $path, string $protocol): void
     {
